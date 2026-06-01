@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>MediaPipe — Real-Time Eye Closure / Blink Detector</title>
+
+<!-- PWA: installable, offline-capable -->
+<link rel="manifest" href="manifest.webmanifest" />
+<meta name="theme-color" content="#0d1117" />
+<link rel="icon" href="icon-192.png" />
+<!-- iOS add-to-home-screen support -->
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="EyeDetect" />
+<link rel="apple-touch-icon" href="icon-192.png" />
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: #0d1117; color: #e6edf3;
+    display: flex; flex-direction: column; align-items: center;
+    min-height: 100vh; padding: 20px;
+  }
+  h1 { font-size: 1.4rem; margin: 0 0 4px; }
+  .sub { color: #8b949e; font-size: 0.85rem; margin-bottom: 16px; text-align:center; }
+  .stage { position: relative; width: 100%; max-width: 640px; line-height: 0; }
+  video, #overlay { width: 100%; border-radius: 12px; display: block; transform: scaleX(-1); }
+  video { background: #000; }
+  #overlay { position: absolute; inset: 0; }
+  .stage.open  video { box-shadow: 0 0 0 4px #2ea043; }
+  .stage.closed video { box-shadow: 0 0 0 4px #da3633; }
+  .controls { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:14px 0; line-height:normal; }
+  button { background:#1f6feb; color:#fff; border:none; padding:10px 18px; border-radius:8px; font-size:0.95rem; cursor:pointer; }
+  button.stop { background:#da3633; }
+  button:disabled { opacity:0.5; cursor:default; }
+  label { font-size:0.85rem; color:#8b949e; }
+  input[type=number]{ width:70px; background:#161b22; border:1px solid #30363d; color:#e6edf3; padding:8px; border-radius:6px; }
+  input[type=checkbox]{ transform:scale(1.2); }
+  .banner {
+    width:100%; max-width:640px; margin-top:8px; border-radius:12px; padding:20px;
+    text-align:center; font-size:1.5rem; font-weight:700;
+    background:#161b22; border:1px solid #30363d; transition:background .1s;
+  }
+  .banner.open   { background:#16361f; color:#3fb950; border-color:#238636; }
+  .banner.closed { background:#3a1416; color:#ff7b72; border-color:#da3633; }
+  .banner.noface { background:#1c1c22; color:#8b949e; }
+  .banner.alarm  { animation: flash .4s steps(1) infinite; }
+  @keyframes flash { 50% { background:#da3633; color:#fff; } }
+  .readout { width:100%; max-width:640px; display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-top:10px; }
+  .card { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:10px 12px; text-align:center; }
+  .card .k { font-size:0.68rem; color:#8b949e; text-transform:uppercase; letter-spacing:.04em; }
+  .card .v { font-size:1.1rem; margin-top:4px; font-variant-numeric:tabular-nums; }
+  .status { font-size:0.8rem; color:#8b949e; margin-top:10px; min-height:1.2em; text-align:center; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#8b949e; margin-right:6px; }
+  .dot.live { background:#2ea043; }
+  .fps { color:#8b949e; }
+</style>
+</head>
+<body>
+  <h1>👁️ Real-Time Eye / Blink Detector</h1>
+  <div class="sub">MediaPipe FaceLandmarker — runs fully in your browser, every frame, no server, no internet.</div>
+
+  <div class="stage" id="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div class="banner noface" id="banner">Loading model…</div>
+
+  <div class="controls">
+    <button id="startBtn" disabled>Start camera</button>
+    <button id="toggleBtn" class="stop" disabled>Pause</button>
+    <button id="installBtn" style="display:none; background:#2ea043;">📲 Install</button>
+    <label>Closed threshold <input type="number" id="thresh" value="0.5" min="0" max="1" step="0.05" /></label>
+    <label>Alarm after <input type="number" id="alarmMs" value="800" min="100" step="100" /> ms</label>
+    <label><input type="checkbox" id="soundOn" checked /> Sound</label>
+  </div>
+
+  <div class="readout">
+    <div class="card"><div class="k">Left eye</div><div class="v" id="vLeft">—</div></div>
+    <div class="card"><div class="k">Right eye</div><div class="v" id="vRight">—</div></div>
+    <div class="card"><div class="k">Blinks</div><div class="v" id="vBlinks">0</div></div>
+    <div class="card"><div class="k">FPS</div><div class="v fps" id="vFps">—</div></div>
+  </div>
+
+  <div class="status"><span class="dot" id="dot"></span><span id="statusText">Initializing…</span></div>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "./mediapipe/vision_bundle.mjs";
+
+const video = document.getElementById("video");
+const overlay = document.getElementById("overlay");
+const octx = overlay.getContext("2d");
+const stage = document.getElementById("stage");
+const banner = document.getElementById("banner");
+const startBtn = document.getElementById("startBtn");
+const toggleBtn = document.getElementById("toggleBtn");
+const threshInput = document.getElementById("thresh");
+const alarmMsInput = document.getElementById("alarmMs");
+const soundOn = document.getElementById("soundOn");
+const vLeft = document.getElementById("vLeft");
+const vRight = document.getElementById("vRight");
+const vBlinks = document.getElementById("vBlinks");
+const vFps = document.getElementById("vFps");
+const statusText = document.getElementById("statusText");
+const dot = document.getElementById("dot");
+
+// MediaPipe landmark indices for the two eyes (for drawing + EAR).
+const LEFT_EYE  = [33, 160, 158, 133, 153, 144];   // person's left (image right)
+const RIGHT_EYE = [362, 385, 387, 263, 373, 380];
+
+let faceLandmarker = null;
+let stream = null, running = false, rafId = null;
+let lastVideoTime = -1;
+let blinkCount = 0, wasClosed = false;
+let closedSince = null;       // timestamp when eyes first went closed
+let lastFpsT = performance.now(), frames = 0;
+
+function setStatus(t, live) { statusText.textContent = t; dot.className = "dot" + (live ? " live" : ""); }
+function setBanner(text, cls, alarm) {
+  banner.textContent = text;
+  banner.className = "banner " + cls + (alarm ? " alarm" : "");
+  stage.className = "stage" + (cls === "open" ? " open" : cls === "closed" ? " closed" : "");
+}
+
+// --- audio beep, no external files ---
+let audioCtx = null;
+function beep() {
+  if (!soundOn.checked) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = "square"; o.frequency.value = 880; g.gain.value = 0.12;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + 0.2);
+  } catch (_) {}
+}
+
+async function init() {
+  setStatus("Loading WASM + model (local)…", false);
+  // All assets are served locally by server.py — nothing fetched from the internet.
+  const fileset = await FilesetResolver.forVisionTasks("./mediapipe/wasm");
+  faceLandmarker = await FaceLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: "./mediapipe/face_landmarker.task" },
+    runningMode: "VIDEO",
+    numFaces: 1,
+    outputFaceBlendshapes: true,   // gives eyeBlinkLeft / eyeBlinkRight scores
+  });
+  startBtn.disabled = false;
+  setBanner("Press “Start camera”", "noface", false);
+  setStatus("Model ready (offline).", false);
+}
+
+async function startCamera() {
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: "user", width: { ideal: 1280 } }, audio: false,
+  });
+  video.srcObject = stream;
+  await video.play();
+  overlay.width = video.videoWidth;
+  overlay.height = video.videoHeight;
+  startBtn.disabled = true;
+  toggleBtn.disabled = false;
+  running = true;
+  toggleBtn.textContent = "Pause"; toggleBtn.className = "stop";
+  setStatus("Detecting", true);
+  loop();
+}
+
+function earFor(landmarks, idx) {
+  // Eye Aspect Ratio = (||p2-p6|| + ||p3-p5||) / (2 * ||p1-p4||)
+  const p = idx.map(i => landmarks[i]);
+  const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  return (d(p[1], p[5]) + d(p[2], p[4])) / (2 * d(p[0], p[3]));
+}
+
+function drawEye(landmarks, idx, closed) {
+  const W = overlay.width, H = overlay.height;
+  octx.fillStyle = closed ? "#ff7b72" : "#3fb950";
+  for (const i of idx) {
+    const lm = landmarks[i];
+    octx.beginPath();
+    octx.arc(lm.x * W, lm.y * H, 3, 0, Math.PI * 2);
+    octx.fill();
+  }
+}
+
+function loop() {
+  if (!running) return;
+  const now = performance.now();
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const res = faceLandmarker.detectForVideo(video, now);
+    octx.clearRect(0, 0, overlay.width, overlay.height);
+
+    if (res.faceLandmarks && res.faceLandmarks.length > 0) {
+      const lm = res.faceLandmarks[0];
+
+      // Blink scores from blendshapes (0 = open, 1 = fully closed).
+      let blinkL = 0, blinkR = 0;
+      if (res.faceBlendshapes && res.faceBlendshapes[0]) {
+        for (const c of res.faceBlendshapes[0].categories) {
+          if (c.categoryName === "eyeBlinkLeft") blinkL = c.score;
+          if (c.categoryName === "eyeBlinkRight") blinkR = c.score;
+        }
+      }
+      const th = parseFloat(threshInput.value) || 0.5;
+      const leftClosed = blinkL > th;
+      const rightClosed = blinkR > th;
+      const bothClosed = leftClosed && rightClosed;
+
+      drawEye(lm, LEFT_EYE, leftClosed);
+      drawEye(lm, RIGHT_EYE, rightClosed);
+
+      vLeft.textContent  = (leftClosed ? "closed " : "open ")  + blinkL.toFixed(2);
+      vRight.textContent = (rightClosed ? "closed " : "open ") + blinkR.toFixed(2);
+
+      // Blink counting: count a blink on the open→closed transition.
+      if (bothClosed && !wasClosed) { blinkCount++; vBlinks.textContent = blinkCount; }
+      wasClosed = bothClosed;
+
+      // Sustained-closure (drowsiness) alarm.
+      if (bothClosed) {
+        if (closedSince === null) closedSince = now;
+        const heldMs = now - closedSince;
+        const alarmMs = parseFloat(alarmMsInput.value) || 800;
+        if (heldMs >= alarmMs) { setBanner("😴 WAKE UP — EYES CLOSED!", "closed", true); beep(); }
+        else { setBanner("😑 Eyes closing…", "closed", false); }
+      } else {
+        closedSince = null;
+        setBanner("👁️ Eyes open", "open", false);
+      }
+    } else {
+      setBanner("🙈 No face detected", "noface", false);
+      vLeft.textContent = "—"; vRight.textContent = "—";
+      closedSince = null; wasClosed = false;
+    }
+  }
+
+  // FPS meter
+  frames++;
+  if (now - lastFpsT >= 1000) { vFps.textContent = frames; frames = 0; lastFpsT = now; }
+
+  rafId = requestAnimationFrame(loop);
+}
+
+toggleBtn.addEventListener("click", () => {
+  running = !running;
+  if (running) { toggleBtn.textContent = "Pause"; toggleBtn.className = "stop"; setStatus("Detecting", true); loop(); }
+  else { toggleBtn.textContent = "Resume"; toggleBtn.className = ""; cancelAnimationFrame(rafId); setStatus("Paused", false); }
+});
+
+startBtn.addEventListener("click", () => startCamera().catch(e => setStatus("Camera error: " + e.message, false)));
+
+init().catch(e => { setBanner("Failed to load model", "noface", false); setStatus("Init error: " + e.message, false); });
+</script>
+
+<!-- PWA: service worker + install button (classic script) -->
+<script>
+  // Register the service worker so the app works offline once installed.
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("sw.js").catch((e) =>
+        console.warn("SW registration failed:", e)
+      );
+    });
+  }
+
+  // Android/Chrome: capture the install prompt and show our own button.
+  const installBtn = document.getElementById("installBtn");
+  let deferredPrompt = null;
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    installBtn.style.display = "";
+  });
+  installBtn.addEventListener("click", async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    deferredPrompt = null;
+    installBtn.style.display = "none";
+  });
+  window.addEventListener("appinstalled", () => { installBtn.style.display = "none"; });
+
+  // iOS Safari has no install prompt — show a one-time hint instead.
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone;
+  if (isIos && !isStandalone) {
+    window.addEventListener("load", () => {
+      const hint = document.createElement("div");
+      hint.style.cssText =
+        "max-width:640px;margin-top:10px;padding:10px 14px;border:1px solid #30363d;" +
+        "border-radius:10px;background:#161b22;color:#8b949e;font-size:0.85rem;text-align:center;";
+      hint.innerHTML = "📲 To install: tap the <b>Share</b> button, then <b>“Add to Home Screen”</b>.";
+      document.body.appendChild(hint);
+    });
+  }
+</script>
+</body>
+</html>
